@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Reads the live board and auto-plays via stockfish.",
   "permissions": ["storage", "scripting", "offscreen", "debugger"],
-  "host_permissions": ["https://www.chess.com/*"],
+  "host_permissions": ["https://www.chess.com/*", "https://api.chess.com/*"],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },

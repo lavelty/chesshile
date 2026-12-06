@@ -13,7 +13,8 @@ const LOG = (...args) => console.log("%c[ChessBot]", "color:#ffd23f;font-weight:
 let lastFen = null;
 let moveResolvers = new Map();
 let stateResolvers = new Map();
-let lastStatus = { color: null, engine: "init", lastMove: null, mode: null, oppAvgMs: null };
+let lastStatus = { color: null, engine: "init", lastMove: null, mode: null, oppAvgMs: null, predictedMove: null, opponent: null };
+let lastPredictedFen = null;
 
 function pushStatus(patch) {
   lastStatus = { ...lastStatus, ...patch };
@@ -66,6 +67,80 @@ function getBoardElement() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// opponent identification + public profile — scrapes the player tag above/below the board,
+// picking whichever one sits on the opposite side of the board from "my" side (flipped-based,
+// same orientation logic as color auto-detect), then asks background.js to pull chess.com's
+// public API for that username. Chess.com's own practice bots (Iron Pawn, Grook, ...) aren't
+// real accounts and simply come back "not found", which the panel shows as-is.
+// ---------------------------------------------------------------------------------------------
+
+const NAME_TAG_SELECTORS = [
+  "[data-test-element='user-tagline-username']",
+  ".user-username-component",
+  ".cc-user-popover-component",
+  ".player-tagline-username",
+  ".player-component .user-tagline-username",
+];
+
+function scrapeOpponentTag(boardEl) {
+  const boardRect = boardEl.getBoundingClientRect();
+  const candidates = [];
+  for (const sel of NAME_TAG_SELECTORS) {
+    document.querySelectorAll(sel).forEach((el) => candidates.push(el));
+  }
+  if (candidates.length === 0) return null;
+
+  // dedupe by element, keep the ones with real text
+  const seen = new Set();
+  const tagged = [];
+  for (const el of candidates) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    const text = (el.textContent || "").trim();
+    if (!text) continue;
+    const rect = el.getBoundingClientRect();
+    tagged.push({ el, text, top: rect.top });
+  }
+  if (tagged.length === 0) return null;
+
+  // opponent's tag sits on the opposite vertical half of the board from ours
+  tagged.sort((a, b) => a.top - b.top);
+  const opponentTag = tagged[0].top < boardRect.top + boardRect.height / 2 ? tagged[0] : tagged[tagged.length - 1];
+
+  const m = opponentTag.text.match(/^(.*?)\s*\((\d+)\)\s*$/);
+  if (m) return { name: m[1].trim(), rating: parseInt(m[2], 10) };
+  return { name: opponentTag.text, rating: null };
+}
+
+let lastOpponentName = null;
+let opponentProfileCache = null;
+
+function fetchOpponentProfile(username) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ type: "GET_OPPONENT_PROFILE", username }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) return resolve(null);
+        resolve(resp.profile);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function refreshOpponentIfNeeded(boardEl) {
+  const tag = scrapeOpponentTag(boardEl);
+  if (!tag || tag.name === lastOpponentName) return;
+  lastOpponentName = tag.name;
+  opponentProfileCache = { loading: true, tagRating: tag.rating, tagName: tag.name };
+  pushStatus({ opponent: opponentProfileCache });
+
+  const profile = await fetchOpponentProfile(tag.name);
+  opponentProfileCache = { loading: false, tagRating: tag.rating, tagName: tag.name, ...(profile || { found: false }) };
+  pushStatus({ opponent: opponentProfileCache });
+}
+
+// ---------------------------------------------------------------------------------------------
 // suggest-only overlay: draws an arrow for the engine's move without touching the board
 // ---------------------------------------------------------------------------------------------
 
@@ -85,23 +160,10 @@ function ensureOverlay(boardEl) {
 
   const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
 
-  const marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
-  marker.id = "cap-arrowhead";
-  marker.setAttribute("markerWidth", "4.2");
-  marker.setAttribute("markerHeight", "4.2");
-  marker.setAttribute("refX", "1.6");
-  marker.setAttribute("refY", "2.1");
-  marker.setAttribute("orient", "auto");
-  const markerPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  markerPath.setAttribute("d", "M0,0 L4.2,2.1 L0,4.2 L1.1,2.1 Z");
-  markerPath.setAttribute("fill", "url(#cap-grad)");
-  marker.appendChild(markerPath);
-  defs.appendChild(marker);
-
   const grad = document.createElementNS("http://www.w3.org/2000/svg", "linearGradient");
   grad.id = "cap-grad";
   grad.setAttribute("gradientUnits", "userSpaceOnUse");
-  [["0%", "#34e8a0"], ["100%", "#22c3ff"]].forEach(([off, c]) => {
+  [["0%", "#34e8a0"], ["55%", "#22c3ff"], ["100%", "#8a6bff"]].forEach(([off, c]) => {
     const stop = document.createElementNS("http://www.w3.org/2000/svg", "stop");
     stop.setAttribute("offset", off);
     stop.setAttribute("stop-color", c);
@@ -109,32 +171,30 @@ function ensureOverlay(boardEl) {
   });
   defs.appendChild(grad);
 
-  const glow = document.createElementNS("http://www.w3.org/2000/svg", "filter");
-  glow.id = "cap-glow";
-  glow.setAttribute("x", "-50%");
-  glow.setAttribute("y", "-50%");
-  glow.setAttribute("width", "200%");
-  glow.setAttribute("height", "200%");
-  const blur = document.createElementNS("http://www.w3.org/2000/svg", "feGaussianBlur");
-  blur.setAttribute("stdDeviation", "2.5");
-  blur.setAttribute("result", "blur");
-  glow.appendChild(blur);
-  const merge = document.createElementNS("http://www.w3.org/2000/svg", "feMerge");
-  const m1 = document.createElementNS("http://www.w3.org/2000/svg", "feMergeNode");
-  m1.setAttribute("in", "blur");
-  const m2 = document.createElementNS("http://www.w3.org/2000/svg", "feMergeNode");
-  m2.setAttribute("in", "SourceGraphic");
-  merge.appendChild(m1);
-  merge.appendChild(m2);
-  glow.appendChild(merge);
-  defs.appendChild(glow);
+  const shadow = document.createElementNS("http://www.w3.org/2000/svg", "filter");
+  shadow.id = "cap-shadow";
+  shadow.setAttribute("x", "-60%");
+  shadow.setAttribute("y", "-60%");
+  shadow.setAttribute("width", "220%");
+  shadow.setAttribute("height", "220%");
+  const drop = document.createElementNS("http://www.w3.org/2000/svg", "feDropShadow");
+  drop.setAttribute("dx", "0");
+  drop.setAttribute("dy", "1.5");
+  drop.setAttribute("stdDeviation", "2.2");
+  drop.setAttribute("flood-color", "#000");
+  drop.setAttribute("flood-opacity", "0.45");
+  shadow.appendChild(drop);
+  defs.appendChild(shadow);
 
   const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
   style.textContent = `
-    .cap-arrow-line { stroke-dasharray: 10 6; animation: cap-dash 0.9s linear infinite; }
+    .cap-arrow-shaft { stroke-dasharray: 9 7; animation: cap-dash 1s linear infinite; }
     @keyframes cap-dash { to { stroke-dashoffset: -32; } }
+    .cap-arrow-head { }
     .cap-arrow-dot { animation: cap-pulse 1.4s ease-in-out infinite; transform-origin: center; }
-    @keyframes cap-pulse { 0%,100% { opacity: 0.55; transform: scale(1); } 50% { opacity: 1; transform: scale(1.25); } }
+    @keyframes cap-pulse { 0%,100% { opacity: 0.5; transform: scale(1); } 50% { opacity: 1; transform: scale(1.3); } }
+    .cap-arrow-ring { animation: cap-ring 1.6s ease-out infinite; transform-origin: center; }
+    @keyframes cap-ring { 0% { opacity: 0.6; transform: scale(0.7); } 100% { opacity: 0; transform: scale(1.6); } }
   `;
   defs.appendChild(style);
 
@@ -171,32 +231,66 @@ function drawSuggestionArrow(boardEl, fromSq, toSq, flipped, fen) {
   const to = getSquareCenter(boardEl, toSq, flipped);
   const fromLocal = { x: from.x - boardRect.left, y: from.y - boardRect.top };
   const toLocal = { x: to.x - boardRect.left, y: to.y - boardRect.top };
+  const cell = boardRect.width / 8;
 
   const dx = toLocal.x - fromLocal.x, dy = toLocal.y - fromLocal.y;
   const len = Math.hypot(dx, dy) || 1;
-  const cell = boardRect.width / 8;
-  const shrink = cell * 0.4;
-  const endX = toLocal.x - (dx / len) * shrink;
-  const endY = toLocal.y - (dy / len) * shrink;
+  const ux = dx / len, uy = dy / len; // unit vector along the arrow
+  const px = -uy, py = ux; // perpendicular unit vector
 
-  const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-  line.setAttribute("class", "cap-arrow-line");
-  line.setAttribute("x1", fromLocal.x);
-  line.setAttribute("y1", fromLocal.y);
-  line.setAttribute("x2", endX);
-  line.setAttribute("y2", endY);
-  line.setAttribute("stroke", "url(#cap-grad)");
-  line.setAttribute("stroke-width", Math.max(5, cell * 0.2));
-  line.setAttribute("stroke-linecap", "round");
-  line.setAttribute("filter", "url(#cap-glow)");
-  line.setAttribute("marker-end", "url(#cap-arrowhead)");
-  svg.appendChild(line);
+  // a gentle outward bow instead of a straight line — reads as hand-drawn rather than schematic
+  const bow = Math.min(len * 0.16, cell * 0.6);
+  const midX = (fromLocal.x + toLocal.x) / 2 + px * bow;
+  const midY = (fromLocal.y + toLocal.y) / 2 + py * bow;
+
+  const headLen = cell * 0.34;
+  const headWidth = cell * 0.26;
+  const shaftWidth = Math.max(4, cell * 0.14);
+
+  // shaft ends where the wedge head begins, pulled back a bit more from the destination square
+  const tipX = toLocal.x - ux * (cell * 0.32);
+  const tipY = toLocal.y - uy * (cell * 0.32);
+  const baseX = tipX - ux * headLen;
+  const baseY = tipY - uy * headLen;
+
+  const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+  group.setAttribute("filter", "url(#cap-shadow)");
+
+  const shaft = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  shaft.setAttribute("class", "cap-arrow-shaft");
+  shaft.setAttribute("d", `M ${fromLocal.x} ${fromLocal.y} Q ${midX} ${midY} ${baseX} ${baseY}`);
+  shaft.setAttribute("fill", "none");
+  shaft.setAttribute("stroke", "url(#cap-grad)");
+  shaft.setAttribute("stroke-width", shaftWidth);
+  shaft.setAttribute("stroke-linecap", "round");
+  group.appendChild(shaft);
+
+  const head = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  head.setAttribute("class", "cap-arrow-head");
+  const wingL = { x: baseX + px * headWidth, y: baseY + py * headWidth };
+  const wingR = { x: baseX - px * headWidth, y: baseY - py * headWidth };
+  const notch = { x: baseX + ux * (headLen * 0.3), y: baseY + uy * (headLen * 0.3) };
+  head.setAttribute("d", `M ${tipX} ${tipY} L ${wingL.x} ${wingL.y} L ${notch.x} ${notch.y} L ${wingR.x} ${wingR.y} Z`);
+  head.setAttribute("fill", "url(#cap-grad)");
+  group.appendChild(head);
+
+  svg.appendChild(group);
+
+  const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  ring.setAttribute("class", "cap-arrow-ring");
+  ring.setAttribute("cx", fromLocal.x);
+  ring.setAttribute("cy", fromLocal.y);
+  ring.setAttribute("r", cell * 0.2);
+  ring.setAttribute("fill", "none");
+  ring.setAttribute("stroke", "url(#cap-grad)");
+  ring.setAttribute("stroke-width", "2");
+  svg.appendChild(ring);
 
   const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
   dot.setAttribute("class", "cap-arrow-dot");
   dot.setAttribute("cx", fromLocal.x);
   dot.setAttribute("cy", fromLocal.y);
-  dot.setAttribute("r", cell * 0.14);
+  dot.setAttribute("r", cell * 0.13);
   dot.setAttribute("fill", "url(#cap-grad)");
   svg.appendChild(dot);
 
@@ -382,24 +476,41 @@ function requestCdpAction(points) {
   });
 }
 
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
 // primary move path: real input-pipeline mouse events via the background's chrome.debugger
 // connection (see background.js) — this is what actually gets recognized as a genuine drag by
 // chess.com, unlike plain JS-dispatched DOM events, and is what gets the opponent bot to reply.
+// The path is deliberately soft: an eased speed curve (slow-fast-slow, like an actual hand
+// movement) plus a small perpendicular wobble that fades out near both ends, instead of a
+// robotic constant-velocity straight line.
 async function cdpDragMove(boardEl, fromSq, toSq, flipped) {
   const from = getSquareCenter(boardEl, fromSq, flipped);
   const to = getSquareCenter(boardEl, toSq, flipped);
 
-  const points = [{ x: from.x, y: from.y, t: "down", delay: rand(40, 90) }];
-  const steps = rand(6, 11);
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const perpAngle = Math.atan2(to.y - from.y, to.x - from.x) + Math.PI / 2;
+  const wobbleAmp = Math.min(dist * 0.035, 3.5);
+
+  const points = [{ x: from.x, y: from.y, t: "down", delay: rand(80, 150) }];
+  const steps = rand(16, 24);
   for (let i = 1; i <= steps; i++) {
-    const t = i / steps;
-    points.push({
-      x: from.x + (to.x - from.x) * t,
-      y: from.y + (to.y - from.y) * t,
-      t: "move",
-      delay: rand(6, 16),
-    });
+    const rawT = i / steps;
+    const t = easeInOutCubic(rawT);
+    let x = from.x + (to.x - from.x) * t;
+    let y = from.y + (to.y - from.y) * t;
+
+    const wobble = Math.sin(rawT * Math.PI) * wobbleAmp * (Math.random() * 0.6 + 0.7);
+    x += Math.cos(perpAngle) * wobble;
+    y += Math.sin(perpAngle) * wobble;
+
+    // slower at the ends (matching the eased curve), quicker through the middle
+    const speedFactor = 0.3 + Math.sin(rawT * Math.PI) * 0.7;
+    points.push({ x, y, t: "move", delay: Math.round(rand(6, 14) / speedFactor) });
   }
+  points.push({ x: to.x, y: to.y, t: "move", delay: rand(60, 120) }); // brief hover before release
   points.push({ x: to.x, y: to.y, t: "up" });
 
   return requestCdpAction(points);
@@ -585,6 +696,7 @@ async function mainLoop() {
 
   trackTurnTiming(position);
   pushStatus({ color: position.myColor, mode, engine: "watching", oppAvgMs: oppAvgMs() });
+  refreshOpponentIfNeeded(position.boardEl); // fire-and-forget, debounced internally by name change
 
   // the position moved on (ours or the opponent's move) — any arrow drawn for the old position
   // is now stale and must disappear immediately rather than lingering until our next move.
@@ -597,6 +709,15 @@ async function mainLoop() {
     return;
   }
   if (position.turn !== position.myColor) {
+    // it's the opponent's turn — run one quick, low-cost analysis of the live position as a
+    // "what would the engine play here" guess. Not a real prediction (their actual move is
+    // hidden info), just a curiosity readout, computed once per position rather than looped.
+    if (position.fen !== lastPredictedFen) {
+      lastPredictedFen = position.fen;
+      requestBestMove(position.fen, 20, 500).then((guess) => {
+        if (guess && guess !== "(none)") pushStatus({ predictedMove: guess });
+      });
+    }
     setTimeout(mainLoop, 400);
     return;
   }
@@ -649,7 +770,7 @@ function injectPanel() {
       :host { all: initial; }
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       .card {
-        width: 230px; background: rgba(22,24,29,0.96); backdrop-filter: blur(10px);
+        width: 252px; background: rgba(22,24,29,0.96); backdrop-filter: blur(10px);
         border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; color: #e8e8ec;
         box-shadow: 0 10px 34px rgba(0,0,0,0.5), 0 0 0 1px rgba(110,168,254,0.06);
         overflow: hidden; user-select: none;
@@ -699,6 +820,32 @@ function injectPanel() {
       button#toggle.on { background: linear-gradient(135deg, #f85149, #d6362e); color: #fff; box-shadow: 0 4px 14px rgba(248,81,73,0.35); }
       button#toggle.off { background: linear-gradient(135deg, #3fb950, #2a9e42); color: #fff; box-shadow: 0 4px 14px rgba(63,185,80,0.35); }
       .collapsed .body { display: none; }
+
+      .opp-card {
+        margin-top: 2px; margin-bottom: 10px; background: rgba(255,255,255,0.03);
+        border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 9px 10px;
+      }
+      .opp-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+      .opp-name { font-size: 12px; font-weight: 700; color: #e8e8ec; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .opp-badge {
+        font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; flex-shrink: 0;
+        background: linear-gradient(135deg, #6ea8fe, #8a6bff); color: #fff;
+      }
+      .opp-sub { font-size: 10.5px; color: #8a8d98; margin-top: 2px; }
+      .opp-row { display: flex; justify-content: space-between; font-size: 10.5px; color: #9a9da6; margin-top: 6px; }
+      .opp-row b { color: #e8e8ec; }
+      .opp-form { display: flex; gap: 4px; margin-top: 6px; }
+      .opp-form span {
+        width: 16px; height: 16px; border-radius: 5px; font-size: 9px; font-weight: 800;
+        display: flex; align-items: center; justify-content: center; color: #15161a;
+      }
+      .opp-form .W { background: #3fb950; }
+      .opp-form .L { background: #f85149; }
+      .opp-form .D { background: #c9cdd6; }
+      .opp-predicted {
+        margin-top: 8px; font-size: 10.5px; color: #8a8d98; display: flex; justify-content: space-between;
+      }
+      .opp-predicted b { color: #ffd23f; font-family: ui-monospace, monospace; }
     </style>
     <div class="card" id="card">
       <div class="head" id="head">
@@ -707,11 +854,21 @@ function injectPanel() {
         <div class="collapse" id="collapseBtn">—</div>
       </div>
       <div class="body" id="body">
+        <div class="opp-card" id="oppCard" style="display:none;">
+          <div class="opp-head">
+            <div class="opp-name" id="oppName">—</div>
+            <div class="opp-badge" id="oppBadge" style="display:none;"></div>
+          </div>
+          <div class="opp-sub" id="oppSub"></div>
+          <div class="opp-row"><span>Pace / move</span><b id="oppPace">—</b></div>
+          <div class="opp-form" id="oppForm"></div>
+          <div class="opp-predicted"><span>Guessed reply</span><b id="oppPredicted">—</b></div>
+        </div>
+
         <div class="status">
           <span>Color</span><b id="stColor">—</b>
           <span>Engine</span><b id="stEngine">—</b>
           <span>Last move</span><b id="stMove">—</b>
-          <span>Opp. pace</span><b id="stOpp">—</b>
         </div>
 
         <label>Mode
@@ -757,16 +914,64 @@ function injectPanel() {
   const stColor = $("stColor");
   const stEngine = $("stEngine");
   const stMove = $("stMove");
-  const stOpp = $("stOpp");
+  const oppCard = $("oppCard");
+  const oppName = $("oppName");
+  const oppBadge = $("oppBadge");
+  const oppSub = $("oppSub");
+  const oppPace = $("oppPace");
+  const oppForm = $("oppForm");
+  const oppPredicted = $("oppPredicted");
 
   function applyModeVisibility() {
     autoOnlySettings.style.display = modeSel.value === "suggest" ? "none" : "block";
   }
 
+  function renderOpponent(opp) {
+    if (!opp) {
+      oppCard.style.display = "none";
+      return;
+    }
+    oppCard.style.display = "block";
+    oppName.textContent = opp.username || opp.tagName || "—";
+
+    if (opp.loading) {
+      oppBadge.style.display = "none";
+      oppSub.textContent = "looking up public profile…";
+    } else if (opp.found) {
+      const best = opp.ratings?.rapid || opp.ratings?.blitz || opp.ratings?.bullet;
+      if (best) {
+        oppBadge.style.display = "inline-block";
+        oppBadge.textContent = (opp.title ? opp.title + " " : "") + best;
+      } else {
+        oppBadge.style.display = "none";
+      }
+      const parts = [];
+      if (opp.ratings?.rapid) parts.push("rapid " + opp.ratings.rapid);
+      if (opp.ratings?.blitz) parts.push("blitz " + opp.ratings.blitz);
+      if (opp.ratings?.bullet) parts.push("bullet " + opp.ratings.bullet);
+      oppSub.textContent = parts.length ? parts.join(" · ") : (opp.country || "public profile");
+    } else {
+      oppBadge.style.display = opp.tagRating ? "inline-block" : "none";
+      if (opp.tagRating) oppBadge.textContent = String(opp.tagRating);
+      oppSub.textContent = "no public profile (practice bot?)";
+    }
+
+    oppForm.innerHTML = "";
+    (opp.recentGames || []).forEach((g) => {
+      const span = document.createElement("span");
+      span.className = g.result;
+      span.textContent = g.result;
+      span.title = g.oppRating ? `vs ${g.oppRating}` : "";
+      oppForm.appendChild(span);
+    });
+  }
+
   function renderStatus(status, enabled) {
     stColor.textContent = status?.color ? (status.color === "white" ? "White" : "Black") : "detecting…";
     stMove.textContent = status?.lastMove || "—";
-    stOpp.textContent = status?.oppAvgMs ? (status.oppAvgMs / 1000).toFixed(1) + "s" : "—";
+    oppPace.textContent = status?.oppAvgMs ? (status.oppAvgMs / 1000).toFixed(1) + "s" : "—";
+    oppPredicted.textContent = status?.predictedMove || "—";
+    renderOpponent(status?.opponent);
 
     const engineLabels = {
       init: "starting…", "no-board": "no board", watching: "watching", thinking: "thinking…",

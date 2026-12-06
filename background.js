@@ -106,7 +106,74 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+// ---------------------------------------------------------------------------------------------
+// opponent public profile — chess.com's public read-only API (no auth needed, CORS-open).
+// Only returns anything for real accounts; chess.com's own practice bots (Iron Pawn, Grook, ...)
+// aren't real accounts and 404 here, which the panel shows plainly rather than guessing.
+// ---------------------------------------------------------------------------------------------
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  return res.json();
+}
+
+async function fetchOpponentProfile(username) {
+  const uname = encodeURIComponent(username.trim().toLowerCase());
+  const [profile, stats] = await Promise.all([
+    fetchJson(`https://api.chess.com/pub/player/${uname}`).catch(() => null),
+    fetchJson(`https://api.chess.com/pub/player/${uname}/stats`).catch(() => null),
+  ]);
+  if (!profile) return { found: false };
+
+  let recentGames = [];
+  try {
+    const archives = await fetchJson(`https://api.chess.com/pub/player/${uname}/games/archives`);
+    const lastArchiveUrl = archives?.archives?.[archives.archives.length - 1];
+    if (lastArchiveUrl) {
+      const archive = await fetchJson(lastArchiveUrl);
+      const games = archive?.games || [];
+      recentGames = games.slice(-5).reverse().map((g) => {
+        const white = g.white?.username?.toLowerCase() === uname;
+        const me = white ? g.white : g.black;
+        const opp = white ? g.black : g.white;
+        let result = "D";
+        if (me?.result === "win") result = "W";
+        else if (opp?.result === "win") result = "L";
+        return { result, oppRating: opp?.rating, timeClass: g.time_class };
+      });
+    }
+  } catch {
+    // archives are a nice-to-have; profile/stats alone are still useful
+  }
+
+  const ratingOf = (key) => stats?.[key]?.last?.rating ?? null;
+  return {
+    found: true,
+    username: profile.username,
+    title: profile.title || null,
+    name: profile.name || null,
+    country: profile.country || null,
+    ratings: {
+      rapid: ratingOf("chess_rapid"),
+      blitz: ratingOf("chess_blitz"),
+      bullet: ratingOf("chess_bullet"),
+    },
+    recentGames,
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "GET_OPPONENT_PROFILE") {
+    (async () => {
+      try {
+        sendResponse({ ok: true, profile: await fetchOpponentProfile(msg.username) });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+    })();
+    return true;
+  }
   if (msg.type === "CDP_DRAG") {
     const tabId = sender.tab && sender.tab.id;
     if (!tabId) {
