@@ -3,84 +3,18 @@
 <head>
 <meta charset="utf-8">
 <style>
-  :root {
-    --bg: #15161a; --panel: #1e2026; --border: #2c2f38; --text: #e8e8ec; --muted: #8a8d98;
-    --accent: #6ea8fe; --on: #3fb950; --off: #f85149; --think: #ffd23f;
-  }
-  * { box-sizing: border-box; }
   body {
-    width: 280px; margin: 0; padding: 14px;
+    width: 230px; margin: 0; padding: 16px; text-align: center;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg); color: var(--text);
+    background: #15161a; color: #e8e8ec;
   }
-  .header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-  .header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-  .header .dot.on { background: var(--on); box-shadow: 0 0 6px var(--on); }
-  .header .dot.off { background: var(--off); }
-  .header .dot.thinking { background: var(--think); box-shadow: 0 0 6px var(--think); animation: pulse 1s infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
-  .title { font-weight: 700; font-size: 14px; }
-
-  .status {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; font-size: 12px; color: var(--muted); margin-bottom: 12px;
-    display: grid; grid-template-columns: auto 1fr; gap: 4px 10px;
-  }
-  .status b { color: var(--text); font-weight: 600; }
-
-  label { display: block; margin-top: 10px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
-  select, input[type=number] {
-    width: 100%; margin-top: 4px; background: var(--panel); color: var(--text);
-    border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 13px;
-  }
-  input[type=range] { width: 100%; margin-top: 6px; accent-color: var(--accent); }
-  .val { font-size: 11px; color: var(--muted); text-align: right; text-transform: none; }
-
-  button#toggle {
-    width: 100%; padding: 10px; margin-top: 16px; border: none; border-radius: 8px;
-    font-weight: 700; font-size: 14px; cursor: pointer; transition: opacity .1s;
-  }
-  button#toggle:active { opacity: 0.8; }
-  button#toggle.on { background: var(--off); color: #fff; }
-  button#toggle.off { background: var(--on); color: #fff; }
-
-  #autoOnlySettings { overflow: hidden; }
+  p { font-size: 12.5px; color: #9a9da6; line-height: 1.5; margin: 6px 0 0; }
+  .title { font-weight: 700; font-size: 13px; }
 </style>
 </head>
 <body>
-  <div class="header">
-    <div class="dot" id="statusDot"></div>
-    <div class="title">Chess Auto Player</div>
-  </div>
-
-  <div class="status">
-    <span>Color</span><b id="stColor">—</b>
-    <span>Engine</span><b id="stEngine">—</b>
-    <span>Last move</span><b id="stMove">—</b>
-  </div>
-
-  <label>Mode
-    <select id="mode">
-      <option value="auto">Auto-play (moves for you)</option>
-      <option value="suggest">Suggest only (arrow overlay)</option>
-    </select>
-  </label>
-
-  <div id="autoOnlySettings">
-    <label>Skill Level <span id="skillVal" class="val"></span>
-      <input type="range" id="skill" min="0" max="20" step="1">
-    </label>
-
-    <label>Think time (ms)
-      <div style="display:flex; gap:6px;">
-        <input type="number" id="minThink" style="width:48%">
-        <input type="number" id="maxThink" style="width:48%">
-      </div>
-    </label>
-  </div>
-
-  <button id="toggle">Start</button>
-
-  <script src="popup.js"></script>
+  <div class="title">Chess Auto Player</div>
+  <p>Controls moved on-page — look for the floating panel in the top-right corner of the
+  chess.com board. It drags, collapses, and shows live status there.</p>
 </body>
 </html>

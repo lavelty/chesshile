@@ -54,5 +54,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ enabled: false, skillLevel: 14, minThinkMs: 600, maxThinkMs: 2200, mode: "auto" });
+  chrome.storage.local.set({
+    enabled: false, skillLevel: 14, minThinkMs: 3000, maxThinkMs: 10000, mode: "auto", adaptiveTiming: true,
+  });
 });
