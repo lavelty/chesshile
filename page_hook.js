@@ -28,6 +28,34 @@
     return false;
   }
 
+  // best-effort direct read of chess.com's own game state — far more reliable than scraping
+  // .piece divs, since it sidesteps DOM class-name churn entirely. Tries several method/property
+  // names because the controller's shape differs between the live-play bundle and the vs-bot one.
+  function tryReadState() {
+    const el = findBoardComponent();
+    if (!el || !el.game) return null;
+    const g = el.game;
+    try {
+      let fen = null;
+      if (typeof g.getFEN === "function") fen = g.getFEN();
+      else if (typeof g.getFen === "function") fen = g.getFen();
+      else if (typeof g.fen === "function") fen = g.fen();
+      else if (typeof g.pgn === "object" && g.pgn && g.pgn.fen) fen = g.pgn.fen;
+
+      let playingAs = null;
+      if (typeof g.getPlayingAs === "function") playingAs = g.getPlayingAs();
+      else if (g.playingAs) playingAs = g.playingAs;
+      // chess.com encodes color as 1=white, 2=black in several builds
+      if (playingAs === 1) playingAs = "white";
+      if (playingAs === 2) playingAs = "black";
+
+      if (!fen) return null;
+      return { fen, playingAs: playingAs || null };
+    } catch (err) {
+      return null;
+    }
+  }
+
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     if (!event.data || event.data.__chessAutoPlayer !== true) return;
@@ -35,6 +63,11 @@
     if (event.data.action === "tryMove") {
       const ok = tryProgrammaticMove(event.data.from, event.data.to, event.data.promotion);
       window.postMessage({ __chessAutoPlayer: true, action: "tryMoveResult", ok, requestId: event.data.requestId }, "*");
+    }
+
+    if (event.data.action === "getState") {
+      const state = tryReadState();
+      window.postMessage({ __chessAutoPlayer: true, action: "getStateResult", state, requestId: event.data.requestId }, "*");
     }
   });
 })();

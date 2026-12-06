@@ -6,10 +6,19 @@ const SQUARE_RE = /square-?(\d)(\d)/;
 
 const FILES = "abcdefgh";
 
+const LOG = (...args) => console.log("%c[ChessBot]", "color:#ffd23f;font-weight:bold", ...args);
+
 let running = false;
 let lastFen = null;
 let pendingRequestId = null;
 let moveResolvers = new Map();
+let stateResolvers = new Map();
+let lastStatus = { color: null, engine: "init", lastMove: null, mode: null };
+
+function pushStatus(patch) {
+  lastStatus = { ...lastStatus, ...patch };
+  chrome.storage.local.set({ __status: lastStatus });
+}
 
 function injectPageHook() {
   const s = document.createElement("script");
@@ -29,7 +38,28 @@ window.addEventListener("message", (event) => {
       moveResolvers.delete(event.data.requestId);
     }
   }
+  if (event.data.action === "getStateResult") {
+    const resolver = stateResolvers.get(event.data.requestId);
+    if (resolver) {
+      resolver(event.data.state);
+      stateResolvers.delete(event.data.requestId);
+    }
+  }
 });
+
+function requestPageState() {
+  return new Promise((resolve) => {
+    const requestId = "st_" + Math.random().toString(36).slice(2);
+    stateResolvers.set(requestId, resolve);
+    window.postMessage({ __chessAutoPlayer: true, action: "getState", requestId }, "*");
+    setTimeout(() => {
+      if (stateResolvers.has(requestId)) {
+        stateResolvers.delete(requestId);
+        resolve(null);
+      }
+    }, 250);
+  });
+}
 
 function getBoardElement() {
   return document.querySelector("wc-chess-board, chess-board");
@@ -132,14 +162,26 @@ function squareIndexToName(fileIdx, rankIdx) {
   return FILES[fileIdx] + (rankIdx + 1);
 }
 
-function readPosition() {
-  const boardEl = getBoardElement();
-  if (!boardEl) return null;
+function countPly() {
+  // several chess.com bundles use different move-list markup; try each, keep the first that
+  // actually finds entries so this doesn't silently return 0 forever on an unrecognized layout.
+  const selectors = [
+    "vertical-move-list .node",
+    ".move-list-row .node",
+    "wc-simple-move-list .node",
+    "[data-cy='move-list'] .node",
+    ".moves-table .node",
+  ];
+  for (const sel of selectors) {
+    const n = document.querySelectorAll(sel).length;
+    if (n > 0) return n;
+  }
+  return 0;
+}
 
-  const flipped = isFlipped(boardEl);
+function scrapeOccupancy(boardEl) {
   const pieces = boardEl.querySelectorAll("div.piece");
-  const occupancy = {}; // square name -> {color, type}
-
+  const occupancy = {};
   pieces.forEach((p) => {
     const pieceMatch = p.className.match(PIECE_RE);
     const sqMatch = p.className.match(SQUARE_RE);
@@ -152,11 +194,32 @@ function readPosition() {
 
     occupancy[sqName] = { color: colorChar === "w" ? "white" : "black", type: typeChar };
   });
+  return occupancy;
+}
 
-  const ply = document.querySelectorAll("vertical-move-list .node, .move-list-row .node").length;
+async function readPosition() {
+  const boardEl = getBoardElement();
+  if (!boardEl) return null;
+
+  const flipped = isFlipped(boardEl);
+  // your own pieces are always drawn on the bottom of the board, so the board's orientation
+  // *is* your color — no setting needed, and it can't go stale if you start a new game.
+  const myColor = flipped ? "black" : "white";
+
+  // fast path: ask page_hook.js for the real FEN straight from chess.com's game controller.
+  const hookState = await requestPageState();
+  if (hookState && hookState.fen) {
+    const turn = hookState.fen.split(" ")[1] === "w" ? "white" : "black";
+    return { fen: hookState.fen, flipped, turn, myColor, boardEl, source: "hook" };
+  }
+
+  // fallback: scrape the DOM ourselves.
+  const occupancy = scrapeOccupancy(boardEl);
+  if (Object.keys(occupancy).length === 0) return null;
+  const ply = countPly();
   const turn = ply % 2 === 0 ? "white" : "black";
-
-  return { occupancy, flipped, turn, boardEl };
+  const fen = occupancyToFen(occupancy, turn);
+  return { fen, flipped, turn, myColor, boardEl, source: "scrape" };
 }
 
 function occupancyToFen(occupancy, turn) {
@@ -301,34 +364,52 @@ function requestBestMove(fen, skillLevel, thinkMs) {
   });
 }
 
+let loggedNoBoard = false;
+
 async function mainLoop() {
-  const { enabled, skillLevel, myColor, minThinkMs, maxThinkMs, mode } = await chrome.storage.local.get([
-    "enabled", "skillLevel", "myColor", "minThinkMs", "maxThinkMs", "mode",
+  const { enabled, skillLevel, minThinkMs, maxThinkMs, mode } = await chrome.storage.local.get([
+    "enabled", "skillLevel", "minThinkMs", "maxThinkMs", "mode",
   ]);
 
   if (!enabled) {
     clearOverlay();
+    pushStatus({ engine: "stopped" });
     setTimeout(mainLoop, 800);
     return;
   }
 
-  const position = readPosition();
+  const position = await readPosition();
   if (!position) {
+    if (!loggedNoBoard) {
+      LOG("board not found yet (not on a game page, or chess.com DOM changed)");
+      loggedNoBoard = true;
+    }
+    pushStatus({ engine: "no-board" });
     setTimeout(mainLoop, 1000);
     return;
   }
+  loggedNoBoard = false;
 
-  const fen = occupancyToFen(position.occupancy, position.turn);
-  if (fen === lastFen || position.turn !== myColor) {
+  pushStatus({ color: position.myColor, mode, engine: "watching" });
+
+  if (position.fen === lastFen) {
+    setTimeout(mainLoop, 400);
+    return;
+  }
+  if (position.turn !== position.myColor) {
     setTimeout(mainLoop, 400);
     return;
   }
 
+  LOG("my turn —", position.source, "fen:", position.fen);
+  pushStatus({ engine: "thinking" });
+
   // suggest mode: run at near-max strength (full skill, longer think) since nothing needs to
   // look human here — no mouse events are fired, it's just an overlay only you can see.
-  const effSkill = mode === "suggest" ? 20 : (skillLevel || 14);
+  const effSkill = mode === "suggest" ? 20 : (skillLevel ?? 14);
   const thinkMs = mode === "suggest" ? 1500 : rand(minThinkMs || 600, maxThinkMs || 2200);
-  const move = await requestBestMove(fen, effSkill, thinkMs);
+  const move = await requestBestMove(position.fen, effSkill, thinkMs);
+  LOG("engine move:", move);
 
   if (move && move !== "(none)") {
     if (mode === "suggest") {
@@ -337,10 +418,14 @@ async function mainLoop() {
       clearOverlay();
       await playUciMove(move, position);
     }
-    lastFen = fen;
+    lastFen = position.fen;
+    pushStatus({ engine: "idle", lastMove: move });
+  } else {
+    pushStatus({ engine: "idle", lastMove: null });
   }
 
   setTimeout(mainLoop, rand(300, 800));
 }
 
+LOG("content script loaded");
 mainLoop();

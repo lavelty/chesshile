@@ -3,39 +3,56 @@
 // offscreen page that stays alive as long as it's "in use").
 
 let offscreenReady = false;
+let offscreenCreating = null;
+const pendingTabs = new Map(); // requestId -> tabId
 
 async function ensureOffscreen() {
-  const existing = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
-  if (existing.length > 0) {
+  if (offscreenReady) return;
+  if (offscreenCreating) return offscreenCreating;
+  offscreenCreating = (async () => {
+    const existing = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+    if (existing.length === 0) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["WORKERS"],
+        justification: "Run stockfish.js in a persistent worker for move calculation",
+      });
+    }
     offscreenReady = true;
-    return;
-  }
-  await chrome.offscreen.createDocument({
-    url: "offscreen.html",
-    reasons: ["WORKERS"],
-    justification: "Run stockfish.js in a persistent worker for move calculation",
-  });
-  offscreenReady = true;
+  })();
+  return offscreenCreating;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "GET_BEST_MOVE") {
+    if (sender.tab) pendingTabs.set(msg.requestId, sender.tab.id);
     (async () => {
-      await ensureOffscreen();
-      chrome.runtime.sendMessage({ type: "ENGINE_GO", fen: msg.fen, skillLevel: msg.skillLevel, thinkMs: msg.thinkMs, requestId: msg.requestId });
+      try {
+        await ensureOffscreen();
+        chrome.runtime.sendMessage({ type: "ENGINE_GO", fen: msg.fen, skillLevel: msg.skillLevel, thinkMs: msg.thinkMs, requestId: msg.requestId });
+      } catch (err) {
+        console.error("[ChessBot/bg] ensureOffscreen failed:", err);
+        const tabId = pendingTabs.get(msg.requestId);
+        pendingTabs.delete(msg.requestId);
+        if (tabId) chrome.tabs.sendMessage(tabId, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: null });
+      }
     })();
     return false; // response comes later via a separate ENGINE_BESTMOVE message forwarded below
   }
   if (msg.type === "ENGINE_BESTMOVE") {
-    // forward offscreen's result to whichever tab asked (tabId stashed by content script per-request)
-    chrome.tabs.query({ active: true, url: "https://www.chess.com/*" }, (tabs) => {
-      for (const t of tabs) {
-        chrome.tabs.sendMessage(t.id, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: msg.move });
-      }
-    });
+    const tabId = pendingTabs.get(msg.requestId);
+    pendingTabs.delete(msg.requestId);
+    if (tabId) {
+      chrome.tabs.sendMessage(tabId, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: msg.move }).catch(() => {});
+    } else {
+      // requester tab unknown (e.g. offscreen doc restarted) — broadcast to every chess.com tab as a fallback
+      chrome.tabs.query({ url: "https://www.chess.com/*" }, (tabs) => {
+        for (const t of tabs) chrome.tabs.sendMessage(t.id, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: msg.move }).catch(() => {});
+      });
+    }
   }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ enabled: false, skillLevel: 14, myColor: "white", minThinkMs: 600, maxThinkMs: 2200, mode: "auto" });
+  chrome.storage.local.set({ enabled: false, skillLevel: 14, minThinkMs: 600, maxThinkMs: 2200, mode: "auto" });
 });

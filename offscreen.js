@@ -9,6 +9,10 @@ let uciReady = false;
 let currentRequestId = null;
 let currentSkillLevel = 14;
 
+engine.onerror = (e) => {
+  console.error("[ChessBot/offscreen] worker error:", e.message, e);
+};
+
 engine.postMessage("uci");
 
 engine.onmessage = (e) => {
