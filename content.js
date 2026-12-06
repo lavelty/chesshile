@@ -787,6 +787,11 @@ function injectPanel() {
       .row2 { display: flex; gap: 6px; }
       .row2 > div { flex: 1; }
       .chk { display: flex; align-items: center; gap: 6px; margin-top: 9px; font-size: 11px; color: #c7c9d1; }
+      .risk-note {
+        margin-top: 5px; font-size: 10px; line-height: 1.4; color: #ffb454;
+        background: rgba(255,180,84,0.08); border: 1px solid rgba(255,180,84,0.25);
+        border-radius: 6px; padding: 5px 7px;
+      }
       .chk input { accent-color: #6ea8fe; }
       button#toggle {
         width: 100%; padding: 10px; margin-top: 12px; border: none; border-radius: 9px;
@@ -860,11 +865,12 @@ function injectPanel() {
           <label>Skill Level <span id="skillVal" class="val"></span>
             <input type="range" id="skill" min="0" max="20" step="1">
           </label>
+          <div class="risk-note" id="skillRisk" style="display:none;">20 + sub-second think time is an easy flag — engine now mixes in a couple of its own weaker lines instead of always #1.</div>
 
           <label>Think time (ms)</label>
           <div class="row2">
-            <div><input type="number" id="minThink" step="100"></div>
-            <div><input type="number" id="maxThink" step="100"></div>
+            <div><input type="number" id="minThink" min="300" step="100"></div>
+            <div><input type="number" id="maxThink" min="300" step="100"></div>
           </div>
 
           <div class="chk">
@@ -883,6 +889,7 @@ function injectPanel() {
   const modeSel = $("mode");
   const skillSlider = $("skill");
   const skillVal = $("skillVal");
+  const skillRisk = $("skillRisk");
   const minThink = $("minThink");
   const maxThink = $("maxThink");
   const adaptiveChk = $("adaptive");
@@ -980,6 +987,7 @@ function injectPanel() {
     maxThink.value = s.maxThinkMs ?? 10000;
     adaptiveChk.checked = s.adaptiveTiming !== false;
     applyModeVisibility();
+    updateSkillRisk();
     updateToggle(!!s.enabled);
     renderStatus(s.__status, !!s.enabled);
     card.classList.toggle("collapsed", !!s.__panelCollapsed);
@@ -996,11 +1004,20 @@ function injectPanel() {
     chrome.storage.local.set({ mode: modeSel.value });
     applyModeVisibility();
   });
+  function updateSkillRisk() {
+    const v = parseInt(skillSlider.value, 10);
+    const t = parseInt(minThink.value, 10) || 0;
+    skillRisk.style.display = (v >= 18 && t < 1000) ? "block" : "none";
+  }
   skillSlider.addEventListener("input", () => {
     skillVal.textContent = skillSlider.value;
     chrome.storage.local.set({ skillLevel: parseInt(skillSlider.value, 10) });
+    updateSkillRisk();
   });
-  minThink.addEventListener("change", () => chrome.storage.local.set({ minThinkMs: parseInt(minThink.value, 10) }));
+  minThink.addEventListener("change", () => {
+    chrome.storage.local.set({ minThinkMs: parseInt(minThink.value, 10) });
+    updateSkillRisk();
+  });
   maxThink.addEventListener("change", () => chrome.storage.local.set({ maxThinkMs: parseInt(maxThink.value, 10) }));
   adaptiveChk.addEventListener("change", () => chrome.storage.local.set({ adaptiveTiming: adaptiveChk.checked }));
   toggleBtn.addEventListener("click", async () => {

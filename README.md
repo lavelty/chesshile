@@ -48,6 +48,19 @@ from board orientation, no setting needed.
 - The suggestion-mode arrow is invalidated the instant the FEN it was drawn for changes (tracked
   via `overlayFen`), so it can't get stuck on screen after a move happens off a stale position.
 
+## Fair-play detection — this is behavioral, not input-method
+
+chrome.debugger input fixed the mechanical "bot doesn't respond" problem, but chess.com's
+fair-play system flags based on how closely your moves correlate to engine output over a game,
+regardless of how the click happened. Skill 20 with a 100-300ms think time is close to 100%
+engine-move correlation with an inhumanly flat response time — that combination gets flagged
+fast and did (account got the "temporarily suspended" notice during testing). `offscreen.js` now
+asks stockfish for its top `MULTIPV = 4` lines instead of just the #1 move and picks among them
+with a skill-scaled weighted random (`pickMove()`) — skill 20 still leans hard on the top line,
+lower skill spreads across the candidates more. The panel also shows a warning when skill ≥18 is
+paired with a sub-second minimum think time. None of this makes high-skill, fast play
+undetectable — it's a mitigation, not a guarantee.
+
 ## Engine license
 
 `stockfish/stockfish.js` + `.wasm` are the prebuilt lite single-threaded binaries from the
