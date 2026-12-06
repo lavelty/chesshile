@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 240px; font-family: system-ui, sans-serif; padding: 12px; background: #1e1e1e; color: #ddd; }
+  label { display: block; margin-top: 10px; font-size: 12px; color: #aaa; }
+  select, input[type=range], input[type=number] { width: 100%; margin-top: 2px; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+  button { width: 100%; padding: 8px; margin-top: 14px; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; }
+  #toggle.on { background: #d9534f; color: #fff; }
+  #toggle.off { background: #5cb85c; color: #fff; }
+  .val { font-size: 11px; color: #777; text-align: right; }
+</style>
+</head>
+<body>
+  <strong>Chess Auto Player</strong>
+
+  <label>Color
+    <select id="color">
+      <option value="white">White</option>
+      <option value="black">Black</option>
+    </select>
+  </label>
+
+  <label>Skill Level <span id="skillVal" class="val"></span>
+    <input type="range" id="skill" min="0" max="20" step="1">
+  </label>
+
+  <label>Think time (ms)
+    <div style="display:flex; gap:6px;">
+      <input type="number" id="minThink" style="width:48%">
+      <input type="number" id="maxThink" style="width:48%">
+    </div>
+  </label>
+
+  <button id="toggle">Start</button>
+
+  <script src="popup.js"></script>
+</body>
+</html>

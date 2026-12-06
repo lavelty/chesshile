@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Chess.com Auto Player",
+  "version": "1.0.0",
+  "description": "Reads the live board and auto-plays via stockfish.",
+  "permissions": ["storage", "scripting"],
+  "host_permissions": ["https://www.chess.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.chess.com/play/*", "https://www.chess.com/game/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["page_hook.js"],
+      "matches": ["https://www.chess.com/*"]
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}
