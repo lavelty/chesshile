@@ -6,6 +6,57 @@ let offscreenReady = false;
 let offscreenCreating = null;
 const pendingTabs = new Map(); // requestId -> tabId
 
+// ---------------------------------------------------------------------------------------------
+// engine request queue — stockfish is a single-threaded, single-search-at-a-time engine, but
+// content.js can legitimately fire two independent requests close together: "what's my best
+// move" and "what would the opponent play" (the red-arrow guess). Without serialization here,
+// a second ENGINE_GO sent while the first search is still running would make offscreen.js
+// overwrite its one `currentRequestId` and attribute the eventual bestmove to the WRONG request
+// — which is exactly the "it tells me to play the opponent's move" bug. Queue instead: only one
+// GET_BEST_MOVE is ever in flight against the engine at a time, the rest wait their turn.
+// ---------------------------------------------------------------------------------------------
+
+let engineBusy = false;
+let engineQueue = []; // { fen, skillLevel, thinkMs, requestId }
+let engineJobTimeout = null;
+
+function processEngineQueue() {
+  if (engineBusy || engineQueue.length === 0) return;
+  engineBusy = true;
+  const job = engineQueue[0];
+
+  // safety valve: if the engine never reports back (crashed worker, dropped message), don't
+  // wedge the queue forever — fail this job out after its think time plus slack and move on.
+  engineJobTimeout = setTimeout(() => {
+    engineJobTimeout = null;
+    engineQueue = engineQueue.filter((j) => j.requestId !== job.requestId);
+    engineBusy = false;
+    const tabId = pendingTabs.get(job.requestId);
+    pendingTabs.delete(job.requestId);
+    if (tabId) chrome.tabs.sendMessage(tabId, { type: "BEST_MOVE_RESULT", requestId: job.requestId, move: null }).catch(() => {});
+    processEngineQueue();
+  }, (job.thinkMs || 1000) + 6000);
+
+  (async () => {
+    try {
+      await ensureOffscreen();
+      chrome.runtime.sendMessage({ type: "ENGINE_GO", fen: job.fen, skillLevel: job.skillLevel, thinkMs: job.thinkMs, requestId: job.requestId });
+    } catch (err) {
+      console.error("[ChessBot/bg] ensureOffscreen failed:", err);
+      if (engineJobTimeout) {
+        clearTimeout(engineJobTimeout);
+        engineJobTimeout = null;
+      }
+      engineQueue = engineQueue.filter((j) => j.requestId !== job.requestId);
+      engineBusy = false;
+      const tabId = pendingTabs.get(job.requestId);
+      pendingTabs.delete(job.requestId);
+      if (tabId) chrome.tabs.sendMessage(tabId, { type: "BEST_MOVE_RESULT", requestId: job.requestId, move: null }).catch(() => {});
+      processEngineQueue();
+    }
+  })();
+}
+
 async function ensureOffscreen() {
   if (offscreenReady) return;
   if (offscreenCreating) return offscreenCreating;
@@ -189,20 +240,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "GET_BEST_MOVE") {
     if (sender.tab) pendingTabs.set(msg.requestId, sender.tab.id);
-    (async () => {
-      try {
-        await ensureOffscreen();
-        chrome.runtime.sendMessage({ type: "ENGINE_GO", fen: msg.fen, skillLevel: msg.skillLevel, thinkMs: msg.thinkMs, requestId: msg.requestId });
-      } catch (err) {
-        console.error("[ChessBot/bg] ensureOffscreen failed:", err);
-        const tabId = pendingTabs.get(msg.requestId);
-        pendingTabs.delete(msg.requestId);
-        if (tabId) chrome.tabs.sendMessage(tabId, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: null });
-      }
-    })();
+    engineQueue.push({ fen: msg.fen, skillLevel: msg.skillLevel, thinkMs: msg.thinkMs, requestId: msg.requestId });
+    processEngineQueue();
     return false; // response comes later via a separate ENGINE_BESTMOVE message forwarded below
   }
   if (msg.type === "ENGINE_BESTMOVE") {
+    if (engineJobTimeout) {
+      clearTimeout(engineJobTimeout);
+      engineJobTimeout = null;
+    }
+    // drop whichever job this result belongs to (normally the front of the queue — serialized
+    // one-at-a-time below — but filter defensively instead of assuming queue[0] in case of any
+    // stray/duplicate message) and free the engine up for the next queued request.
+    engineQueue = engineQueue.filter((j) => j.requestId !== msg.requestId);
+    engineBusy = false;
+
     const tabId = pendingTabs.get(msg.requestId);
     pendingTabs.delete(msg.requestId);
     if (tabId) {
@@ -213,6 +265,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         for (const t of tabs) chrome.tabs.sendMessage(t.id, { type: "BEST_MOVE_RESULT", requestId: msg.requestId, move: msg.move }).catch(() => {});
       });
     }
+
+    processEngineQueue();
   }
 });
 
