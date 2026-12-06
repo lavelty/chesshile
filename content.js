@@ -15,6 +15,7 @@ let moveResolvers = new Map();
 let stateResolvers = new Map();
 let lastStatus = { color: null, engine: "init", lastMove: null, mode: null, oppAvgMs: null, predictedMove: null, opponent: null };
 let lastPredictedFen = null;
+let arrowsFen = null; // fen the currently-drawn arrows reflect — any other fen clears them all
 
 function pushStatus(patch) {
   lastStatus = { ...lastStatus, ...patch };
@@ -144,8 +145,13 @@ async function refreshOpponentIfNeeded(boardEl) {
 // suggest-only overlay: draws an arrow for the engine's move without touching the board
 // ---------------------------------------------------------------------------------------------
 
+// Flat, chess.com/lichess-style move arrows — a straight shaft and a solid triangular head,
+// semi-transparent, no gradients/dash-animation/curve gimmicks. Multiple independent arrows can
+// be on screen at once (id-keyed), so "our move" and "opponent's guessed reply" can coexist in
+// different colors without fighting over the same DOM.
+
 let overlaySvg = null;
-let overlayFen = null; // fen the current arrow was drawn for — any other fen invalidates it
+const overlayArrows = new Map(); // id -> <g> element
 
 function ensureOverlay(boardEl) {
   if (overlaySvg && overlaySvg.isConnected) return overlaySvg;
@@ -159,45 +165,20 @@ function ensureOverlay(boardEl) {
   svg.style.zIndex = "9999";
 
   const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
-
-  const grad = document.createElementNS("http://www.w3.org/2000/svg", "linearGradient");
-  grad.id = "cap-grad";
-  grad.setAttribute("gradientUnits", "userSpaceOnUse");
-  [["0%", "#34e8a0"], ["55%", "#22c3ff"], ["100%", "#8a6bff"]].forEach(([off, c]) => {
-    const stop = document.createElementNS("http://www.w3.org/2000/svg", "stop");
-    stop.setAttribute("offset", off);
-    stop.setAttribute("stop-color", c);
-    grad.appendChild(stop);
-  });
-  defs.appendChild(grad);
-
   const shadow = document.createElementNS("http://www.w3.org/2000/svg", "filter");
   shadow.id = "cap-shadow";
-  shadow.setAttribute("x", "-60%");
-  shadow.setAttribute("y", "-60%");
-  shadow.setAttribute("width", "220%");
-  shadow.setAttribute("height", "220%");
+  shadow.setAttribute("x", "-50%");
+  shadow.setAttribute("y", "-50%");
+  shadow.setAttribute("width", "200%");
+  shadow.setAttribute("height", "200%");
   const drop = document.createElementNS("http://www.w3.org/2000/svg", "feDropShadow");
   drop.setAttribute("dx", "0");
-  drop.setAttribute("dy", "1.5");
-  drop.setAttribute("stdDeviation", "2.2");
+  drop.setAttribute("dy", "1");
+  drop.setAttribute("stdDeviation", "1.3");
   drop.setAttribute("flood-color", "#000");
-  drop.setAttribute("flood-opacity", "0.45");
+  drop.setAttribute("flood-opacity", "0.5");
   shadow.appendChild(drop);
   defs.appendChild(shadow);
-
-  const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
-  style.textContent = `
-    .cap-arrow-shaft { stroke-dasharray: 9 7; animation: cap-dash 1s linear infinite; }
-    @keyframes cap-dash { to { stroke-dashoffset: -32; } }
-    .cap-arrow-head { }
-    .cap-arrow-dot { animation: cap-pulse 1.4s ease-in-out infinite; transform-origin: center; }
-    @keyframes cap-pulse { 0%,100% { opacity: 0.5; transform: scale(1); } 50% { opacity: 1; transform: scale(1.3); } }
-    .cap-arrow-ring { animation: cap-ring 1.6s ease-out infinite; transform-origin: center; }
-    @keyframes cap-ring { 0% { opacity: 0.6; transform: scale(0.7); } 100% { opacity: 0; transform: scale(1.6); } }
-  `;
-  defs.appendChild(style);
-
   svg.appendChild(defs);
 
   const parent = boardEl.offsetParent || boardEl.parentElement || document.body;
@@ -205,27 +186,37 @@ function ensureOverlay(boardEl) {
   parent.appendChild(svg);
 
   overlaySvg = svg;
+  overlayArrows.clear();
   return svg;
 }
 
-function clearOverlay() {
-  overlayFen = null;
-  if (overlaySvg) {
-    while (overlaySvg.childNodes.length > 1) overlaySvg.removeChild(overlaySvg.lastChild); // keep defs
+function sizeOverlay(boardEl) {
+  const boardRect = boardEl.getBoundingClientRect();
+  const parent = (boardEl.offsetParent || boardEl.parentElement || document.body).getBoundingClientRect();
+  overlaySvg.setAttribute("width", boardRect.width);
+  overlaySvg.setAttribute("height", boardRect.height);
+  overlaySvg.style.left = (boardRect.left - parent.left) + "px";
+  overlaySvg.style.top = (boardRect.top - parent.top) + "px";
+  return boardRect;
+}
+
+function removeArrow(id) {
+  const existing = overlayArrows.get(id);
+  if (existing) {
+    existing.remove();
+    overlayArrows.delete(id);
   }
 }
 
-function drawSuggestionArrow(boardEl, fromSq, toSq, flipped, fen) {
-  const boardRect = boardEl.getBoundingClientRect();
-  const parent = (boardEl.offsetParent || boardEl.parentElement || document.body).getBoundingClientRect();
+function clearOverlay() {
+  for (const id of Array.from(overlayArrows.keys())) removeArrow(id);
+}
 
-  const svg = ensureOverlay(boardEl);
-  svg.setAttribute("width", boardRect.width);
-  svg.setAttribute("height", boardRect.height);
-  svg.style.left = (boardRect.left - parent.left) + "px";
-  svg.style.top = (boardRect.top - parent.top) + "px";
-
-  while (svg.childNodes.length > 1) svg.removeChild(svg.lastChild); // keep defs
+// id: "mine" | "predicted" (or anything) — lets two arrows coexist without clobbering each other.
+function drawArrow(boardEl, id, fromSq, toSq, flipped, color) {
+  ensureOverlay(boardEl);
+  const boardRect = sizeOverlay(boardEl);
+  removeArrow(id);
 
   const from = getSquareCenter(boardEl, fromSq, flipped);
   const to = getSquareCenter(boardEl, toSq, flipped);
@@ -235,67 +226,46 @@ function drawSuggestionArrow(boardEl, fromSq, toSq, flipped, fen) {
 
   const dx = toLocal.x - fromLocal.x, dy = toLocal.y - fromLocal.y;
   const len = Math.hypot(dx, dy) || 1;
-  const ux = dx / len, uy = dy / len; // unit vector along the arrow
-  const px = -uy, py = ux; // perpendicular unit vector
+  const ux = dx / len, uy = dy / len;
+  const px = -uy, py = ux;
 
-  // a gentle outward bow instead of a straight line — reads as hand-drawn rather than schematic
-  const bow = Math.min(len * 0.16, cell * 0.6);
-  const midX = (fromLocal.x + toLocal.x) / 2 + px * bow;
-  const midY = (fromLocal.y + toLocal.y) / 2 + py * bow;
+  const headLen = cell * 0.32;
+  const headWidth = cell * 0.22;
+  const shaftWidth = Math.max(5, cell * 0.16);
 
-  const headLen = cell * 0.34;
-  const headWidth = cell * 0.26;
-  const shaftWidth = Math.max(4, cell * 0.14);
-
-  // shaft ends where the wedge head begins, pulled back a bit more from the destination square
-  const tipX = toLocal.x - ux * (cell * 0.32);
-  const tipY = toLocal.y - uy * (cell * 0.32);
+  // stop short of the destination square's center so the head doesn't bury itself in the piece
+  const tipX = toLocal.x - ux * (cell * 0.3);
+  const tipY = toLocal.y - uy * (cell * 0.3);
   const baseX = tipX - ux * headLen;
   const baseY = tipY - uy * headLen;
 
   const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
   group.setAttribute("filter", "url(#cap-shadow)");
+  group.setAttribute("opacity", "0.85");
 
-  const shaft = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  shaft.setAttribute("class", "cap-arrow-shaft");
-  shaft.setAttribute("d", `M ${fromLocal.x} ${fromLocal.y} Q ${midX} ${midY} ${baseX} ${baseY}`);
-  shaft.setAttribute("fill", "none");
-  shaft.setAttribute("stroke", "url(#cap-grad)");
+  const shaft = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  shaft.setAttribute("x1", fromLocal.x);
+  shaft.setAttribute("y1", fromLocal.y);
+  shaft.setAttribute("x2", baseX);
+  shaft.setAttribute("y2", baseY);
+  shaft.setAttribute("stroke", color);
   shaft.setAttribute("stroke-width", shaftWidth);
   shaft.setAttribute("stroke-linecap", "round");
   group.appendChild(shaft);
 
-  const head = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  head.setAttribute("class", "cap-arrow-head");
+  const head = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
   const wingL = { x: baseX + px * headWidth, y: baseY + py * headWidth };
   const wingR = { x: baseX - px * headWidth, y: baseY - py * headWidth };
-  const notch = { x: baseX + ux * (headLen * 0.3), y: baseY + uy * (headLen * 0.3) };
-  head.setAttribute("d", `M ${tipX} ${tipY} L ${wingL.x} ${wingL.y} L ${notch.x} ${notch.y} L ${wingR.x} ${wingR.y} Z`);
-  head.setAttribute("fill", "url(#cap-grad)");
+  head.setAttribute("points", `${tipX},${tipY} ${wingL.x},${wingL.y} ${wingR.x},${wingR.y}`);
+  head.setAttribute("fill", color);
   group.appendChild(head);
 
-  svg.appendChild(group);
-
-  const ring = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-  ring.setAttribute("class", "cap-arrow-ring");
-  ring.setAttribute("cx", fromLocal.x);
-  ring.setAttribute("cy", fromLocal.y);
-  ring.setAttribute("r", cell * 0.2);
-  ring.setAttribute("fill", "none");
-  ring.setAttribute("stroke", "url(#cap-grad)");
-  ring.setAttribute("stroke-width", "2");
-  svg.appendChild(ring);
-
-  const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-  dot.setAttribute("class", "cap-arrow-dot");
-  dot.setAttribute("cx", fromLocal.x);
-  dot.setAttribute("cy", fromLocal.y);
-  dot.setAttribute("r", cell * 0.13);
-  dot.setAttribute("fill", "url(#cap-grad)");
-  svg.appendChild(dot);
-
-  overlayFen = fen;
+  overlaySvg.appendChild(group);
+  overlayArrows.set(id, group);
 }
+
+const ARROW_COLOR_MINE = "#3fd16a";
+const ARROW_COLOR_PREDICTED = "#ff3b30";
 
 function isFlipped(boardEl) {
   return (boardEl.className || "").includes("flipped");
@@ -699,9 +669,11 @@ async function mainLoop() {
   refreshOpponentIfNeeded(position.boardEl); // fire-and-forget, debounced internally by name change
 
   // the position moved on (ours or the opponent's move) — any arrow drawn for the old position
-  // is now stale and must disappear immediately rather than lingering until our next move.
-  if (mode === "suggest" && overlayFen && overlayFen !== position.fen) {
+  // is now stale and must disappear immediately, in both modes (auto-play shows its own
+  // about-to-play arrow too, not just suggest-only).
+  if (position.fen !== arrowsFen) {
     clearOverlay();
+    arrowsFen = position.fen;
   }
 
   if (position.fen === lastFen) {
@@ -710,12 +682,15 @@ async function mainLoop() {
   }
   if (position.turn !== position.myColor) {
     // it's the opponent's turn — run one quick, low-cost analysis of the live position as a
-    // "what would the engine play here" guess. Not a real prediction (their actual move is
-    // hidden info), just a curiosity readout, computed once per position rather than looped.
+    // "what would the engine play here" guess, shown as a red arrow. Not a real prediction
+    // (their actual move is hidden info), just a curiosity readout, computed once per position.
     if (position.fen !== lastPredictedFen) {
       lastPredictedFen = position.fen;
       requestBestMove(position.fen, 20, 500).then((guess) => {
-        if (guess && guess !== "(none)") pushStatus({ predictedMove: guess });
+        if (guess && guess !== "(none)" && position.fen === arrowsFen) {
+          pushStatus({ predictedMove: guess });
+          drawArrow(position.boardEl, "predicted", guess.slice(0, 2), guess.slice(2, 4), position.flipped, ARROW_COLOR_PREDICTED);
+        }
       });
     }
     setTimeout(mainLoop, 400);
@@ -734,11 +709,14 @@ async function mainLoop() {
   LOG("engine move:", move);
 
   if (move && move !== "(none)") {
-    if (mode === "suggest") {
-      drawSuggestionArrow(position.boardEl, move.slice(0, 2), move.slice(2, 4), position.flipped, position.fen);
-    } else {
-      clearOverlay();
+    // shown in both modes: in auto-play this is the move about to be made, visible for a beat
+    // before it actually plays, instead of only appearing in suggest-only mode.
+    drawArrow(position.boardEl, "mine", move.slice(0, 2), move.slice(2, 4), position.flipped, ARROW_COLOR_MINE);
+
+    if (mode !== "suggest") {
+      await sleep(rand(250, 450));
       await playUciMove(move, position);
+      removeArrow("mine");
     }
     lastFen = position.fen;
     pushStatus({ engine: "idle", lastMove: move });

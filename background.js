@@ -70,21 +70,18 @@ async function detachTab(tabId) {
 
 // Chrome's "started debugging this browser" infobar is drawn by the browser chrome itself, not
 // the page — there is no API, flag, or manifest key that hides or suppresses it while attached.
-// What we *can* do is keep the attach window as short as possible: attach right before the
-// points for this one move, detach the instant they're done, rather than staying attached for
-// the whole session. The bar still flashes briefly per move instead of sitting there constantly.
+// Re-attaching before every single move (and detaching right after) made the bar flash on and
+// off constantly, which reads as *more* noticeable than just leaving it up. So: attach once,
+// stay attached for as long as the extension is enabled, detach only on Stop. One bar appearing
+// once beats it popping in and out on every move.
 async function cdpDrag(tabId, points) {
-  try {
-    await ensureDebuggerAttached(tabId);
-    for (const p of points) {
-      const type = p.t === "down" ? "mousePressed" : p.t === "up" ? "mouseReleased" : "mouseMoved";
-      await debuggerSendCommand(tabId, "Input.dispatchMouseEvent", {
-        type, x: p.x, y: p.y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
-      });
-      if (p.delay) await sleep(p.delay);
-    }
-  } finally {
-    await detachTab(tabId);
+  await ensureDebuggerAttached(tabId);
+  for (const p of points) {
+    const type = p.t === "down" ? "mousePressed" : p.t === "up" ? "mouseReleased" : "mouseMoved";
+    await debuggerSendCommand(tabId, "Input.dispatchMouseEvent", {
+      type, x: p.x, y: p.y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
+    });
+    if (p.delay) await sleep(p.delay);
   }
 }
 
