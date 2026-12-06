@@ -23,7 +23,91 @@ async function ensureOffscreen() {
   return offscreenCreating;
 }
 
+// ---------------------------------------------------------------------------------------------
+// CDP-level input injection — chess.com's move-commit path apparently checks for a trusted
+// input event (isTrusted) somewhere in its pointer handling: plain JS-dispatched PointerEvents
+// move the piece visually but never get the opponent bot to reply, while a real mouse drag does.
+// chrome.debugger's Input.dispatchMouseEvent goes through Chrome's own input pipeline instead of
+// the page's JS event dispatch, so it's indistinguishable from real hardware input to the page —
+// this is the same technique CDP-based automation (Puppeteer/Playwright) relies on.
+// ---------------------------------------------------------------------------------------------
+
+const debuggedTabs = new Set();
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function debuggerAttach(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.attach({ tabId }, "1.3", () => {
+      const err = chrome.runtime.lastError;
+      if (err && !/already attach/i.test(err.message || "")) return reject(new Error(err.message));
+      debuggedTabs.add(tabId);
+      resolve();
+    });
+  });
+}
+
+function debuggerSendCommand(tabId, method, params) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
+      const err = chrome.runtime.lastError;
+      if (err) return reject(new Error(err.message));
+      resolve(result);
+    });
+  });
+}
+
+async function ensureDebuggerAttached(tabId) {
+  if (debuggedTabs.has(tabId)) return;
+  await debuggerAttach(tabId);
+}
+
+async function cdpDrag(tabId, points) {
+  await ensureDebuggerAttached(tabId);
+  for (const p of points) {
+    const type = p.t === "down" ? "mousePressed" : p.t === "up" ? "mouseReleased" : "mouseMoved";
+    await debuggerSendCommand(tabId, "Input.dispatchMouseEvent", {
+      type, x: p.x, y: p.y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
+    });
+    if (p.delay) await sleep(p.delay);
+  }
+}
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId) debuggedTabs.delete(source.tabId);
+});
+chrome.tabs.onRemoved.addListener((tabId) => debuggedTabs.delete(tabId));
+
+async function detachAllDebuggers() {
+  for (const tabId of Array.from(debuggedTabs)) {
+    await new Promise((resolve) => chrome.debugger.detach({ tabId }, () => resolve()));
+    debuggedTabs.delete(tabId);
+  }
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.enabled && changes.enabled.newValue === false) {
+    detachAllDebuggers();
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "CDP_DRAG") {
+    const tabId = sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "no tab" });
+      return false;
+    }
+    (async () => {
+      try {
+        await cdpDrag(tabId, msg.points);
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+    })();
+    return true; // async sendResponse
+  }
   if (msg.type === "GET_BEST_MOVE") {
     if (sender.tab) pendingTabs.set(msg.requestId, sender.tab.id);
     (async () => {

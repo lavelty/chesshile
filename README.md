@@ -34,13 +34,17 @@ from board orientation, no setting needed.
 - `square-XY` class regex and the move-list selectors in `countPly()` depend on chess.com's
   current DOM — these are only a fallback now (see below), but verify against the live board if
   the fallback ever needs to carry weight after a site update.
-- Moves are executed via synthetic pointer-drag (`domFallbackMove`) — confirmed to be the path
-  that actually registers with chess.com's own handlers and gets the bot opponent to reply.
-  `page_hook.js`'s programmatic `el.game.move()` was tried as the primary path first but in some
-  builds only mutates local render state without committing the move server-side, which is why
-  auto-play moves were visually happening but the opponent never responded. It's now only used
-  as a fallback, and `playUciMove()` verifies the turn actually flipped after the DOM drag before
-  falling back to it.
+- Moves are executed via `chrome.debugger`'s CDP `Input.dispatchMouseEvent` (`cdpDragMove` in
+  `content.js`, dispatched from `background.js`) as the primary path. Both the earlier
+  JS-dispatched `PointerEvent` approach and `page_hook.js`'s programmatic `el.game.move()` moved
+  the piece visually but chess.com's move-commit logic never registered it server-side, so the
+  bot opponent never replied — isTrusted (or an equivalent "was this a real input event" check)
+  appears to gate the commit somewhere in their pointer handling. CDP input goes through Chrome's
+  own input pipeline rather than page JS, so it's indistinguishable from a real mouse drag to the
+  page. This requires the `debugger` permission in `manifest.json` — Chrome shows an infobar
+  ("chess.com — Chess.com Auto Player started debugging this browser") while it's attached;
+  that's expected, not an error. `playUciMove()` verifies the turn actually flipped after each
+  attempt and falls back in order: CDP → plain DOM events → page hook.
 - The suggestion-mode arrow is invalidated the instant the FEN it was drawn for changes (tracked
   via `overlayFen`), so it can't get stuck on screen after a move happens off a stale position.
 

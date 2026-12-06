@@ -342,6 +342,9 @@ function dispatchPointerSequence(el, x, y, type) {
   el.dispatchEvent(new MouseEvent("mouse" + type, opts));
 }
 
+// weakest fallback: plain JS-dispatched events. chess.com's move-commit handler appears to check
+// isTrusted somewhere, so this moves the piece visually but the opponent bot often never replies
+// — kept only in case the debugger API is unavailable (e.g. "debugger" permission revoked).
 async function domFallbackMove(boardEl, fromSq, toSq, flipped) {
   const from = getSquareCenter(boardEl, fromSq, flipped);
   const to = getSquareCenter(boardEl, toSq, flipped);
@@ -366,6 +369,49 @@ async function domFallbackMove(boardEl, fromSq, toSq, flipped) {
   return true;
 }
 
+function requestCdpAction(points) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ type: "CDP_DRAG", points }, (resp) => {
+        if (chrome.runtime.lastError) return resolve(false);
+        resolve(!!(resp && resp.ok));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+// primary move path: real input-pipeline mouse events via the background's chrome.debugger
+// connection (see background.js) — this is what actually gets recognized as a genuine drag by
+// chess.com, unlike plain JS-dispatched DOM events, and is what gets the opponent bot to reply.
+async function cdpDragMove(boardEl, fromSq, toSq, flipped) {
+  const from = getSquareCenter(boardEl, fromSq, flipped);
+  const to = getSquareCenter(boardEl, toSq, flipped);
+
+  const points = [{ x: from.x, y: from.y, t: "down", delay: rand(40, 90) }];
+  const steps = rand(6, 11);
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    points.push({
+      x: from.x + (to.x - from.x) * t,
+      y: from.y + (to.y - from.y) * t,
+      t: "move",
+      delay: rand(6, 16),
+    });
+  }
+  points.push({ x: to.x, y: to.y, t: "up" });
+
+  return requestCdpAction(points);
+}
+
+async function cdpClick(x, y) {
+  return requestCdpAction([
+    { x, y, t: "down", delay: rand(30, 60) },
+    { x, y, t: "up" },
+  ]);
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -387,7 +433,7 @@ function requestHookMove(from, to, promotion) {
   });
 }
 
-function clickPromotionPiece(promotion) {
+async function clickPromotionPiece(promotion) {
   const promoSel = {
     q: "[data-piece='q'], .promotion-piece.wq, .promotion-piece.bq",
     r: "[data-piece='r'], .promotion-piece.wr, .promotion-piece.br",
@@ -395,39 +441,49 @@ function clickPromotionPiece(promotion) {
     n: "[data-piece='n'], .promotion-piece.wn, .promotion-piece.bn",
   }[promotion];
   const el = document.querySelector(promoSel);
-  if (el) el.click();
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const ok = await cdpClick(cx, cy);
+  if (!ok) el.click();
 }
 
-// Synthetic pointer-drag is the path that actually registers as a real user move with
-// chess.com's own handlers (same code path as a human dragging a piece), which is what makes
-// the bot opponent reply. The page_hook's programmatic `game.move()` call only mutates local
-// render state in some bundles without committing the move server-side — that's what caused
-// "bot doesn't respond in auto mode, but works fine when I play myself". So: DOM drag is now
-// primary, and we *verify* the turn actually flipped afterward; only if it didn't do we fall
-// back to the hook as a last resort.
+// Move execution, in priority order:
+//   1. chrome.debugger / CDP Input.dispatchMouseEvent (cdpDragMove) — real input-pipeline events,
+//      indistinguishable from an actual mouse drag to the page. This is what gets the bot
+//      opponent to actually reply; chess.com's move-commit path appears to gate on a trusted
+//      input event somewhere, so anything JS-dispatched can move the piece visually without the
+//      server-side game ever registering it as a real move.
+//   2. plain JS-dispatched PointerEvents (domFallbackMove) — kept only for when the debugger API
+//      itself is unavailable.
+//   3. page_hook's programmatic game.move() — last resort; mutates local render state in some
+//      chess.com bundles without committing server-side, so it's the weakest option.
+// After attempting, the turn is verified via the page hook's real FEN; if it didn't flip, the
+// next option down the list is tried.
 async function playUciMove(uciMove, position) {
   const from = uciMove.slice(0, 2);
   const to = uciMove.slice(2, 4);
   const promotion = uciMove.length > 4 ? uciMove[4] : null;
 
+  async function turnFlipped() {
+    await sleep(250);
+    const verify = await requestPageState();
+    const turnNow = verify && verify.fen ? (verify.fen.split(" ")[1] === "w" ? "white" : "black") : null;
+    return turnNow !== null && turnNow !== position.myColor;
+  }
+
+  const cdpOk = await cdpDragMove(position.boardEl, from, to, position.flipped);
+  if (cdpOk && promotion) await clickPromotionPiece(promotion);
+  if (cdpOk && (await turnFlipped())) return;
+
+  LOG("CDP drag didn't register — falling back to plain DOM events");
   const domAttempted = await domFallbackMove(position.boardEl, from, to, position.flipped);
-  if (promotion) {
-    await sleep(300);
-    clickPromotionPiece(promotion);
-  }
+  if (domAttempted && promotion) await clickPromotionPiece(promotion);
+  if (domAttempted && (await turnFlipped())) return;
 
-  await sleep(250);
-  const verify = await requestPageState();
-  const turnNow = verify && verify.fen ? (verify.fen.split(" ")[1] === "w" ? "white" : "black") : null;
-
-  if (!domAttempted || (turnNow && turnNow === position.myColor)) {
-    LOG("DOM move didn't register — falling back to page hook");
-    const hookOk = await requestHookMove(from, to, promotion);
-    if (hookOk && promotion) {
-      await sleep(300);
-      clickPromotionPiece(promotion);
-    }
-  }
+  LOG("DOM move didn't register either — falling back to page hook");
+  const hookOk = await requestHookMove(from, to, promotion);
+  if (hookOk && promotion) await clickPromotionPiece(promotion);
 }
 
 function requestBestMove(fen, skillLevel, thinkMs) {
@@ -593,11 +649,13 @@ function injectPanel() {
       :host { all: initial; }
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       .card {
-        width: 230px; background: rgba(22,24,29,0.96); backdrop-filter: blur(6px);
-        border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; color: #e8e8ec;
-        box-shadow: 0 8px 28px rgba(0,0,0,0.45); overflow: hidden; user-select: none;
-        transition: height .15s ease;
+        width: 230px; background: rgba(22,24,29,0.96); backdrop-filter: blur(10px);
+        border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; color: #e8e8ec;
+        box-shadow: 0 10px 34px rgba(0,0,0,0.5), 0 0 0 1px rgba(110,168,254,0.06);
+        overflow: hidden; user-select: none;
+        animation: cap-panel-in .25s cubic-bezier(.2,.8,.3,1);
       }
+      @keyframes cap-panel-in { from { opacity: 0; transform: translateY(-6px) scale(.97); } to { opacity: 1; transform: none; } }
       .head {
         display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: grab;
         background: rgba(255,255,255,0.03); border-bottom: 1px solid rgba(255,255,255,0.06);
@@ -622,7 +680,9 @@ function injectPanel() {
       select, input[type=number] {
         width: 100%; margin-top: 3px; background: #1b1d23; color: #e8e8ec;
         border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 5px 7px; font-size: 12px;
+        transition: border-color .12s ease;
       }
+      select:focus, input[type=number]:focus { outline: none; border-color: #6ea8fe; }
       input[type=range] { width: 100%; margin-top: 5px; accent-color: #6ea8fe; }
       .val { font-size: 10px; color: #9a9da6; text-align: right; text-transform: none; }
       .row2 { display: flex; gap: 6px; }
@@ -630,11 +690,14 @@ function injectPanel() {
       .chk { display: flex; align-items: center; gap: 6px; margin-top: 9px; font-size: 11px; color: #c7c9d1; }
       .chk input { accent-color: #6ea8fe; }
       button#toggle {
-        width: 100%; padding: 9px; margin-top: 12px; border: none; border-radius: 8px;
+        width: 100%; padding: 10px; margin-top: 12px; border: none; border-radius: 9px;
         font-weight: 700; font-size: 13px; cursor: pointer;
+        transition: transform .08s ease, box-shadow .12s ease, filter .12s ease;
       }
-      button#toggle.on { background: #f85149; color: #fff; }
-      button#toggle.off { background: #3fb950; color: #fff; }
+      button#toggle:hover { filter: brightness(1.08); }
+      button#toggle:active { transform: scale(.97); }
+      button#toggle.on { background: linear-gradient(135deg, #f85149, #d6362e); color: #fff; box-shadow: 0 4px 14px rgba(248,81,73,0.35); }
+      button#toggle.off { background: linear-gradient(135deg, #3fb950, #2a9e42); color: #fff; box-shadow: 0 4px 14px rgba(63,185,80,0.35); }
       .collapsed .body { display: none; }
     </style>
     <div class="card" id="card">
