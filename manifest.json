@@ -3,8 +3,11 @@
   "name": "Chess.com Auto Player",
   "version": "1.0.0",
   "description": "Reads the live board and auto-plays via stockfish.",
-  "permissions": ["storage", "scripting"],
+  "permissions": ["storage", "scripting", "offscreen"],
   "host_permissions": ["https://www.chess.com/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "background": {
     "service_worker": "background.js"
   },
