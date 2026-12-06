@@ -37,5 +37,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ enabled: false, skillLevel: 14, myColor: "white", minThinkMs: 600, maxThinkMs: 2200 });
+  chrome.storage.local.set({ enabled: false, skillLevel: 14, myColor: "white", minThinkMs: 600, maxThinkMs: 2200, mode: "auto" });
 });

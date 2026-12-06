@@ -35,6 +35,95 @@ function getBoardElement() {
   return document.querySelector("wc-chess-board, chess-board");
 }
 
+// --- suggest-only overlay: draws an arrow for the engine's move without touching the board ---
+
+let overlaySvg = null;
+
+function ensureOverlay(boardEl) {
+  if (overlaySvg && overlaySvg.isConnected) return overlaySvg;
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.id = "chess-auto-player-overlay";
+  svg.style.position = "absolute";
+  svg.style.top = "0";
+  svg.style.left = "0";
+  svg.style.pointerEvents = "none";
+  svg.style.zIndex = "9999";
+
+  const marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
+  marker.id = "cap-arrowhead";
+  marker.setAttribute("markerWidth", "6");
+  marker.setAttribute("markerHeight", "6");
+  marker.setAttribute("refX", "3");
+  marker.setAttribute("refY", "3");
+  marker.setAttribute("orient", "auto");
+  const markerPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  markerPath.setAttribute("d", "M0,0 L6,3 L0,6 Z");
+  markerPath.setAttribute("fill", "#ffd23f");
+  marker.appendChild(markerPath);
+  const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+
+  const parent = boardEl.offsetParent || boardEl.parentElement || document.body;
+  if (getComputedStyle(parent).position === "static") parent.style.position = "relative";
+  parent.appendChild(svg);
+
+  overlaySvg = svg;
+  return svg;
+}
+
+function clearOverlay() {
+  if (overlaySvg) {
+    while (overlaySvg.lastChild) overlaySvg.removeChild(overlaySvg.lastChild);
+  }
+}
+
+function drawSuggestionArrow(boardEl, fromSq, toSq, flipped) {
+  const boardRect = boardEl.getBoundingClientRect();
+  const parent = (boardEl.offsetParent || boardEl.parentElement || document.body).getBoundingClientRect();
+
+  const svg = ensureOverlay(boardEl);
+  svg.setAttribute("width", boardRect.width);
+  svg.setAttribute("height", boardRect.height);
+  svg.style.left = (boardRect.left - parent.left) + "px";
+  svg.style.top = (boardRect.top - parent.top) + "px";
+
+  while (svg.childNodes.length > 1) svg.removeChild(svg.lastChild); // keep defs (first child)
+
+  const from = getSquareCenter(boardEl, fromSq, flipped);
+  const to = getSquareCenter(boardEl, toSq, flipped);
+  const fromLocal = { x: from.x - boardRect.left, y: from.y - boardRect.top };
+  const toLocal = { x: to.x - boardRect.left, y: to.y - boardRect.top };
+
+  // pull the arrowhead back a bit so it doesn't bury itself inside the destination piece
+  const dx = toLocal.x - fromLocal.x, dy = toLocal.y - fromLocal.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const shrink = (boardRect.width / 8) * 0.35;
+  const endX = toLocal.x - (dx / len) * shrink;
+  const endY = toLocal.y - (dy / len) * shrink;
+
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  line.setAttribute("x1", fromLocal.x);
+  line.setAttribute("y1", fromLocal.y);
+  line.setAttribute("x2", endX);
+  line.setAttribute("y2", endY);
+  line.setAttribute("stroke", "#ffd23f");
+  line.setAttribute("stroke-width", Math.max(4, boardRect.width / 8 * 0.18));
+  line.setAttribute("stroke-linecap", "round");
+  line.setAttribute("opacity", "0.9");
+  line.setAttribute("marker-end", "url(#cap-arrowhead)");
+  svg.appendChild(line);
+
+  const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  dot.setAttribute("cx", fromLocal.x);
+  dot.setAttribute("cy", fromLocal.y);
+  dot.setAttribute("r", boardRect.width / 8 * 0.12);
+  dot.setAttribute("fill", "#ffd23f");
+  dot.setAttribute("opacity", "0.9");
+  svg.appendChild(dot);
+}
+
 function isFlipped(boardEl) {
   return (boardEl.className || "").includes("flipped");
 }
@@ -213,11 +302,12 @@ function requestBestMove(fen, skillLevel, thinkMs) {
 }
 
 async function mainLoop() {
-  const { enabled, skillLevel, myColor, minThinkMs, maxThinkMs } = await chrome.storage.local.get([
-    "enabled", "skillLevel", "myColor", "minThinkMs", "maxThinkMs",
+  const { enabled, skillLevel, myColor, minThinkMs, maxThinkMs, mode } = await chrome.storage.local.get([
+    "enabled", "skillLevel", "myColor", "minThinkMs", "maxThinkMs", "mode",
   ]);
 
   if (!enabled) {
+    clearOverlay();
     setTimeout(mainLoop, 800);
     return;
   }
@@ -234,11 +324,19 @@ async function mainLoop() {
     return;
   }
 
-  const thinkMs = rand(minThinkMs || 600, maxThinkMs || 2200);
-  const move = await requestBestMove(fen, skillLevel || 14, thinkMs);
+  // suggest mode: run at near-max strength (full skill, longer think) since nothing needs to
+  // look human here — no mouse events are fired, it's just an overlay only you can see.
+  const effSkill = mode === "suggest" ? 20 : (skillLevel || 14);
+  const thinkMs = mode === "suggest" ? 1500 : rand(minThinkMs || 600, maxThinkMs || 2200);
+  const move = await requestBestMove(fen, effSkill, thinkMs);
 
   if (move && move !== "(none)") {
-    await playUciMove(move, position);
+    if (mode === "suggest") {
+      drawSuggestionArrow(position.boardEl, move.slice(0, 2), move.slice(2, 4), position.flipped);
+    } else {
+      clearOverlay();
+      await playUciMove(move, position);
+    }
     lastFen = fen;
   }
 

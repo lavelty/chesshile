@@ -16,6 +16,13 @@
 <body>
   <strong>Chess Auto Player</strong>
 
+  <label>Mode
+    <select id="mode">
+      <option value="auto">Auto-play (moves for you)</option>
+      <option value="suggest">Suggest only (arrow overlay)</option>
+    </select>
+  </label>
+
   <label>Color
     <select id="color">
       <option value="white">White</option>
@@ -23,16 +30,18 @@
     </select>
   </label>
 
-  <label>Skill Level <span id="skillVal" class="val"></span>
-    <input type="range" id="skill" min="0" max="20" step="1">
-  </label>
+  <div id="autoOnlySettings">
+    <label>Skill Level <span id="skillVal" class="val"></span>
+      <input type="range" id="skill" min="0" max="20" step="1">
+    </label>
 
-  <label>Think time (ms)
-    <div style="display:flex; gap:6px;">
-      <input type="number" id="minThink" style="width:48%">
-      <input type="number" id="maxThink" style="width:48%">
-    </div>
-  </label>
+    <label>Think time (ms)
+      <div style="display:flex; gap:6px;">
+        <input type="number" id="minThink" style="width:48%">
+        <input type="number" id="maxThink" style="width:48%">
+      </div>
+    </label>
+  </div>
 
   <button id="toggle">Start</button>
 
